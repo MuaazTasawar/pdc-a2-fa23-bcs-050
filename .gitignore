@@ -1,0 +1,11 @@
+# model artifacts (downloaded by Jenkins from Kaggle, never committed)
+*.pt
+*.pth
+out/
+kaggle_out/
+# local secrets
+kaggle.json
+.env
+__pycache__/
+*.pyc
+.venv/
