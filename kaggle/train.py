@@ -36,6 +36,9 @@ SEED, TRAIN_FRAC, TEST_FRAC = 1420256969, 0.7, 0.2   # from config/FA23-BCS-050.
 STORE = 176            # cached image size (short side resize + center crop)
 IMG = 224              # network input size
 BATCH_PER_GPU = 128
+READ_THREADS = 24      # per decode process; 4 processes -> ~96 files in flight
+SMOKE = False          # True = tiny quick run to test the pipeline end-to-end
+TARGET_MINUTES = 60    # first run: pick 15-20 epochs so the whole run lands near this
 FIRST = dict(epochs=20, lr=0.05, warmup=1, eval_every=1)
 RETRAIN = dict(epochs=5, lr=0.005, warmup=0, eval_every=0, replay=30000)
 
@@ -98,11 +101,19 @@ def split(seed, food_dir, tr=0.70, te=0.20):
 
 
 def gpu_count():
-    try:
-        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout
-        return sum(1 for l in out.splitlines() if l.startswith("GPU "))
-    except FileNotFoundError:
+    """Ask torch in a CHILD process, so this process never initialises CUDA
+    (keeps the parent free of CUDA state before the GPU workers start)."""
+    code = ("import torch;n=torch.cuda.device_count();print(n);"
+            "[print(torch.cuda.get_device_name(i)) for i in range(n)]")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    lines = r.stdout.split("\n")
+    for name in lines[1:]:
+        if name.strip():
+            log("  device:", name.strip())
+    if r.returncode != 0:
+        log("gpu probe failed:", r.stderr[-500:])
         return 0
+    return int(lines[0])
 
 
 # --------------------------------------------------------------- the cache ---
@@ -114,14 +125,25 @@ def _init_worker(path, n, food):
     _W["food"] = food
 
 
+def _read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def _fill(job):
+    """Kaggle's /kaggle/input is a network mount: each file open is slow, so
+    fetch the bytes with many threads, then decode on this process's CPU."""
+    import io
+    from concurrent.futures import ThreadPoolExecutor
     start, ids = job
     bad = 0
-    for k, iid in enumerate(ids):
-        try:
-            _W["arr"][start + k] = load_small(f"{_W['food']}/images/{iid}.jpg")
-        except Exception:
-            bad += 1
+    with ThreadPoolExecutor(READ_THREADS) as ex:
+        futs = [ex.submit(_read, f"{_W['food']}/images/{iid}.jpg") for iid in ids]
+        for k, fu in enumerate(futs):
+            try:
+                _W["arr"][start + k] = load_small(io.BytesIO(fu.result()))
+            except Exception:
+                bad += 1
     _W["arr"].flush()
     return len(ids), bad
 
@@ -230,7 +252,7 @@ def evaluate(model, arr, labels, rank, world, bs=256):
 
 
 def worker(rank, world, job):
-    """One process per GPU. job: dict with paths/hyper-params (fork start)."""
+    """One process per GPU. job: dict with paths/hyper-params (spawn start)."""
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ["MASTER_PORT"] = str(job["port"])
     torch.cuda.set_device(rank)
@@ -242,8 +264,9 @@ def worker(rank, world, job):
         log(f"worker: world={world} GPUs:",
             [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])
 
-    tr_x, tr_y = job["train_x"], job["train_y"]
-    te_x, te_y = job["test_x"], job["test_y"]
+    tr_y, te_y = job["train_y"], job["test_y"]          # memmaps opened per process
+    tr_x = np.memmap(job["train_x"], np.uint8, "r", shape=(len(tr_y), STORE, STORE, 3))
+    te_x = np.memmap(job["test_x"], np.uint8, "r", shape=(len(te_y), STORE, STORE, 3))
     ckpt = torch.load(job["ckpt"], map_location="cpu", weights_only=False) if job["ckpt"] else None
     model = build_model(job["n_classes"], ckpt).cuda().to(memory_format=torch.channels_last)
     net = nn.parallel.DistributedDataParallel(model, device_ids=[rank]) if world > 1 else model
@@ -318,9 +341,10 @@ def free_port():
 
 
 def launch(world, job):
-    """Fork one process per GPU (fork: works in Kaggle scripts and notebooks)."""
+    """Start one fresh process per GPU. 'spawn', not 'fork': forking after the
+    parent has used torch's CPU thread pool deadlocks the children."""
     job = dict(job, port=free_port())
-    tmp.start_processes(worker, args=(world, job), nprocs=world, join=True, start_method="fork")
+    tmp.start_processes(worker, args=(world, job), nprocs=world, join=True, start_method="spawn")
     return json.loads(Path(job["result"]).read_text())
 
 
@@ -330,7 +354,8 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     ngpu = gpu_count()
     log(f"GPU count: {ngpu}")
-    print(subprocess.run(["nvidia-smi"], capture_output=True, text=True).stdout, flush=True)
+    log("CUDA_VISIBLE_DEVICES =", os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "| /dev/nvidia*:", sorted(p.name for p in Path("/dev").glob("nvidia[0-9]*")))
     if ngpu == 0:
         sys.exit("No GPU - enable the T4 x2 accelerator")
     if ngpu < 2:
@@ -378,14 +403,20 @@ def main():
         ids = [r[0] for r in batch_rows] + replay
         labels = [r[1] for r in batch_rows] + [cidx[i.split("/")[0]] for i in replay]
 
+    if SMOKE:   # small subset, 2 epochs: checks caching, DDP, eval, saving
+        ids, labels, test_ids = ids[::35], labels[::35], test_ids[::20]
+        hp = dict(hp, epochs=2)
+        log(f"SMOKE TEST: train={len(ids)} test={len(test_ids)}")
+
     import shutil
     log("disk /tmp free GB:", round(shutil.disk_usage("/tmp").free / 1e9, 1))
-    train_x = build_cache("train", ids, food)
-    test_x = build_cache("test", test_ids, food)
+    build_cache("train", ids, food)
+    build_cache("test", test_ids, food)
+    train_x, test_x = str(CACHE / "train.u8"), str(CACHE / "test.u8")
     train_y = np.array(labels, dtype=np.int64)
     test_y = np.array([cidx[i.split("/")[0]] for i in test_ids], dtype=np.int64)
 
-    if first:   # download pretrained weights once, before forking
+    if first:   # download pretrained weights once, before starting workers
         build_model(len(classes))
 
     job = dict(train_x=train_x, train_y=train_y, test_x=test_x, test_y=test_y,
@@ -397,6 +428,13 @@ def main():
         log("=== timing: 1 epoch on 1 GPU ===")
         one = launch(1, dict(job, timing_only=True, hp=dict(hp, epochs=1)))
         speed = {"epoch_seconds_1gpu": one["epoch_seconds"], "img_per_s_1gpu": one["img_per_s"]}
+        # choose 15-20 epochs so the whole first run lands near TARGET_MINUTES
+        est_epoch = one["epoch_seconds"] / 1.8 * 1.12           # 2 GPUs + per-epoch test eval
+        left = TARGET_MINUTES * 60 - (time.time() - t_start) - 90
+        if not SMOKE:
+            hp = dict(hp, epochs=int(max(15, min(20, left // est_epoch))))
+        job["hp"] = hp
+        log(f"estimated 2-GPU epoch ~{est_epoch:.0f}s -> training {hp['epochs']} epochs")
 
     log(f"=== training on {ngpu} GPU(s), {hp['epochs']} epochs, {len(train_y)} images ===")
     res = launch(ngpu, job)
