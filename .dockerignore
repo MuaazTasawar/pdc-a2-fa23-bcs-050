@@ -1,0 +1,8 @@
+.git
+data
+datasets
+kaggle
+config
+*.txt
+!app/requirements.txt
+**/__pycache__

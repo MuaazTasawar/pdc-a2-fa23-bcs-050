@@ -9,3 +9,6 @@ kaggle.json
 __pycache__/
 *.pyc
 .venv/
+
+# Kaggle run output used to build the image
+model/
