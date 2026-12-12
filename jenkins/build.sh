@@ -23,6 +23,13 @@ export KAGGLE_API_TOKEN
 WORK="$WORKSPACE/.build"
 rm -rf "$WORK" && mkdir -p "$WORK"
 ts() { date +%H:%M:%S; }
+# run a kaggle command without its progress bars in the console log
+quiet() {
+  local rc=0
+  "$@" > "$WORK/quiet.log" 2>&1 || rc=$?
+  tr '\r' '\n' < "$WORK/quiet.log" | grep -v '%|' | grep -v '^[[:space:]]*$' || true
+  return $rc
+}
 
 wait_dataset_ready() {   # $1 = dataset ref
   for i in $(seq 1 60); do
@@ -50,7 +57,7 @@ echo "Batch: $BATCH ($(($(wc -l < "$BATCH") - 1)) rows)"
 mkdir -p "$WORK/batch"
 cp datasets/batches/dataset-metadata.json "$WORK/batch/"
 cp "$BATCH" "$WORK/batch/"
-kaggle datasets version -p "$WORK/batch" -m "$BATCH_NAME (Jenkins build $BUILD_NUMBER)"
+quiet kaggle datasets version -p "$WORK/batch" -m "$BATCH_NAME (Jenkins build $BUILD_NUMBER)"
 wait_dataset_ready "$BATCH_DS"
 
 # ---------------------------------------------------------------------------
@@ -87,9 +94,10 @@ done
 # ---------------------------------------------------------------------------
 echo "=== (4) kaggle kernels output ==="
 mkdir -p "$WORK/out"
-kaggle kernels output "$KERNEL" -p "$WORK/out" >/dev/null
+quiet kaggle kernels output "$KERNEL" -p "$WORK/out"
 test -s "$WORK/out/model.pt" && test -s "$WORK/out/metrics.json"
-grep -h "GPU count\|device:\|mode:\|batch \|epoch {\|METRICS" "$WORK/out/"*.log 2>/dev/null | sed 's/^/  kaggle| /' | head -40 || true
+echo "--- Kaggle run log (key lines)"
+jq -r '.[].data' "$WORK/out/"*.log 2>/dev/null | grep -E "GPU count|device:|mode:|batch |cache |epoch \{|METRICS" | sed 's/^/  kaggle| /' || true
 RUN_BATCH=$(jq -r .trained_on_batch "$WORK/out/metrics.json")
 if [ "$RUN_BATCH" != "$BATCH_NAME" ]; then
   echo "metrics.json is for '$RUN_BATCH', expected '$BATCH_NAME' - stale output"; exit 1
@@ -118,11 +126,11 @@ echo "metrics: $(jq -c '{accuracy,model_version,trained_on_batch,gpus,train_minu
 echo "--- upload model.pt as a new checkpoint version"
 mkdir -p "$WORK/ckpt"
 cp datasets/checkpoint/dataset-metadata.json model/model.pt model/metrics.json "$WORK/ckpt/"
-kaggle datasets version -p "$WORK/ckpt" -m "$VERSION acc=$NEW ($BATCH_NAME)"
+quiet kaggle datasets version -p "$WORK/ckpt" -m "$VERSION acc=$NEW ($BATCH_NAME)"
 wait_dataset_ready "$CKPT_DS"
 
 echo "--- docker build + push :latest and :$VERSION"
-docker build -t "$IMAGE:latest" -t "$IMAGE:$VERSION" .
+docker build -q -t "$IMAGE:latest" -t "$IMAGE:$VERSION" .
 echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USER" --password-stdin
 docker push "$IMAGE:$VERSION"
 docker push "$IMAGE:latest"
