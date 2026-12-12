@@ -132,8 +132,8 @@ wait_dataset_ready "$CKPT_DS"
 echo "--- docker build + push :latest and :$VERSION"
 docker build -q -t "$IMAGE:latest" -t "$IMAGE:$VERSION" .
 echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USER" --password-stdin
-docker push "$IMAGE:$VERSION"
-docker push "$IMAGE:latest"
+docker push -q "$IMAGE:$VERSION"
+docker push -q "$IMAGE:latest"
 docker logout >/dev/null
 
 echo "--- replace the running container"
